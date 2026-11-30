@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TELIUM: The Charles Darwin</title>
+<style>
+:root {color-scheme:dark;font-family:Arial,Helvetica,sans-serif}
+*{box-sizing:border-box}
+body{background:#0e1520;color:#e8eef5;max-width:900px;margin:26px auto;padding:0 16px}
+h1{font-size:clamp(35px,8vw,52px);letter-spacing:5px;color:#ff986d;margin:0}
+p{line-height:1.55}.intro{color:#bac9d8}
+section{background:#1b2b3c;padding:22px;border-radius:10px;margin:16px 0}
+#log{background:#101b28;padding:16px;height:370px;overflow:auto;white-space:pre-wrap;line-height:1.7;border:1px solid #253951}
+#log div{min-height:1.7em}
+#status{display:flex;flex-wrap:wrap;gap:12px;font-weight:bold}
+#status span{background:#101b28;padding:12px;border-radius:7px}
+button{border:0;border-radius:5px;padding:12px 16px;margin:4px;background:#365b77;color:#fff;cursor:pointer;font:inherit}
+button:hover:not(:disabled){background:#4b7899}button:disabled{opacity:.42;cursor:default}
+#actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+#input-panel{background:#101b28;padding:13px;border-radius:6px;margin-top:12px}
+#input-panel[hidden]{display:none}
+#prompt{margin:0 0 10px 0;font-weight:bold}
+label{display:block;margin-bottom:8px}
+input{font:inherit;background:#edf3f8;color:#101b28;padding:10px;border:0;border-radius:4px;max-width:200px;width:100%}
+#input-feedback{color:#ffc49c;min-height:1.4em}
+small{color:#9eafbf}
+</style>
+</head>
+<body>
+<h1>TELIUM</h1>
+<p class="intro">THE CHARLES DARWIN. Trap the queen alien before the station runs out of power.</p>
+<section>
+<div id="status" aria-label="Game statistics"></div>
+<h3>Mission log</h3>
+<div id="log" role="log" aria-live="polite" aria-relevant="additions"></div>
+<h3>Connected modules</h3>
+<div id="actions"></div>
+<div id="input-panel" hidden>
+<p id="prompt"></p>
+<div id="options"></div>
+<label id="amount-label" for="amount" hidden>How much fuel will you use?</label>
+<input id="amount" type="number" min="1" step="1" placeholder="Fuel amount" hidden>
+<button id="confirm" hidden>Confirm</button>
+<p id="input-feedback"></p>
+</div>
+<button id="lock">SCANNER: LOCK</button>
+<button id="restart">Restart game</button>
+</section>
+<p><small>Move by selecting a connected module. SCANNER: LOCK blocks one module and costs 25 to 50 power when successful. Each movement costs 1 power. During worker encounters, choose S (short blast) to frighten the worker or L (long blast) to kill it. The game uses the same rules and narrative messages as the Stage 9 Python file.</small></p>
+<script>
+'use strict';
+// Module connections are copied directly from the 17 Charles_Darwin text files.
+const rooms={"1": [2, 3], "2": [1, 5], "3": [1, 6], "4": [5, 8], "5": [2, 4, 6, 10], "6": [3, 5, 7, 11], "7": [6, 13], "8": [4, 9, 14], "9": [8, 10, 14, 15], "10": [5, 9, 15], "11": [6, 12, 16], "12": [11, 13, 16, 17], "13": [7, 12, 17], "14": [8, 9], "15": [9, 10], "16": [11, 12], "17": [12, 13]};
+const pick=a=>a[Math.floor(Math.random()*a.length)];
+const randint=(a,b)=>a+Math.floor(Math.random()*(b-a+1));
+const $=id=>document.getElementById(id);
+let g;
+let mode='move'; // move, lock, workerAction, workerFuel, ended
+let workerAction='';
+
+function say(text='') {
+  const item=document.createElement('div');
+  item.textContent=text;
+  $('log').appendChild(item);
+  $('log').scrollTop=$('log').scrollHeight;
+}
+function showPanel(prompt) {
+  $('input-panel').hidden=false;
+  $('prompt').textContent=prompt;
+  $('options').replaceChildren();
+  $('amount').hidden=true;
+  $('amount-label').hidden=true;
+  $('confirm').hidden=true;
+  $('input-feedback').textContent='';
+}
+function hidePanel(){ $('input-panel').hidden=true; }
+function option(label,fn) {
+  const b=document.createElement('button');b.textContent=label;b.onclick=fn;
+  $('options').appendChild(b);
+}
+function update() {
+  $('status').replaceChildren();
+  for(const [name,value] of [['Module',g.module],['Power',g.power],['Fuel',g.fuel],['Locked',g.locked||'None']]){
+    const badge=document.createElement('span');badge.textContent=name+': '+value;
+    $('status').appendChild(badge);
+  }
+  $('actions').replaceChildren();
+  if(mode==='move') {
+    for(const n of rooms[g.module]){
+      const b=document.createElement('button');b.textContent='Module '+n;
+      b.onclick=()=>move(n);$('actions').appendChild(b);
+    }
+  }
+  $('lock').disabled=mode!=='move';
+}
+function finish(){
+  mode='ended';hidePanel();
+  // The Python program checks won and alive after the main loop, in this order.
+  if(g.won){
+    say('The queen is trapped and you burn it with your flamethrower.');
+    say('Game over. You win!');
+  }
+  if(!g.alive){
+    say('The station has run out of power. Unable to sustain life support, you die.');
+  }
+  update();
+}
+function start(){
+  const available=Array.from({length:16},(_,i)=>i+2);
+  for(let i=available.length-1;i>0;i--){const j=randint(0,i);[available[i],available[j]]=[available[j],available[i]];}
+  let i=0;
+  const queen=available[i];
+  const vents=[];for(let n=0;n<3;n++)vents.push(available[++i]);
+  const panels=[];for(let n=0;n<2;n++)panels.push(available[++i]);
+  const workers=[];for(let n=0;n<3;n++)workers.push(available[++i]);
+  g={module:1,last:0,queen,vents,panels,workers,power:100,fuel:500,locked:0,alive:true,won:false};
+  mode='move';workerAction='';hidePanel();$('log').replaceChildren();
+  // These are printed by stage9.py for debugging.
+  say('Queen alien is located in module: '+g.queen);
+  say('Ventilation shafts are located in modules: '+JSON.stringify(g.vents));
+  say('Information panels are located in modules: '+JSON.stringify(g.panels));
+  say('Worker aliens are located in modules: '+JSON.stringify(g.workers));
+  enter();
+}
+function loadModule(){
+  say('');
+  say('--------------------------------------------------------');
+  say('You are in module '+g.module);
+}
+function enter(){
+  // Exact order in Python: load, vent, queen, worker, low fuel, intuition, moves.
+  loadModule();
+  if(g.vents.includes(g.module)){
+    say('There is a bank of fuel cells here.');
+    say('You load one into your flamethrower.');
+    const gained=50;
+    say('Fuel was '+g.fuel+' now reading: '+(g.fuel+gained));
+    g.fuel+=gained;
+    say('The doors suddenly lock shut.');
+    say('Our only escape is to climb into the ventilation shaft.');
+    say('We follow the passages and find ourselves sliding down.');
+    g.module=randint(1,17);
+    loadModule(); // Python does not recursively check the new module's vent on arrival.
+  }
+  if(g.module===g.queen){
+    say('There it is! The queen alien is in this module...');
+    let moves=randint(1,3),allowLast=false;
+    while(moves>0){
+      const escapes=rooms[g.queen].filter(n=>n!==g.module && n!==g.locked && (allowLast || n!==g.last));
+      if(!escapes.length){
+        g.won=true;say("...and the door is locked. It's trapped.");break;
+      }
+      if(moves===1)say('...and has escaped.');
+      g.queen=pick(escapes);
+      moves-=1;
+      allowLast=true;
+      if(g.vents.includes(g.queen)){
+        say('We can hear scuttling in the ventilation shafts.');
+        do {g.queen=randint(1,17);} while(g.vents.includes(g.queen));
+        moves=0;
+      }
+    }
+  }
+  if(g.won || !g.alive){finish();return;}
+  if(g.workers.includes(g.module)){
+    workerEncounter();return;
+  }
+  afterEncounter();
+}
+function afterEncounter(){
+  if(!g.won&&g.alive){
+    if(g.fuel<100)say('Warning: low flamethrower fuel!');
+    for(const adjacent of rooms[g.module]){
+      if(g.workers.includes(adjacent))say('I can hear something scuttling!');
+      if(g.vents.includes(adjacent))say('I can feel cold air!');
+      if(adjacent===g.queen)say('Listen! Did you hear that?');
+    }
+    say('From here you can move to modules: '+rooms[g.module].join(' '));
+    say('What do you want to do next? (MOVE, SCANNER)');
+    mode='move';hidePanel();update();
+  }
+}
+function move(to){
+  if(mode!=='move'||!rooms[g.module].includes(to))return;
+  g.last=g.module;g.module=to;g.power-=1;
+  if(g.power<=0){g.alive=false;finish();return;}
+  enter();
+}
+function beginLock(){
+  if(mode!=='move')return;
+  mode='lock';
+  showPanel('Scanner ready. Enter command (LOCK): LOCK');
+  say('Scanner ready. Enter command (LOCK): LOCK');
+  const lab=document.createElement('label');lab.htmlFor='amount';lab.textContent='Enter module to lock:';
+  $('options').appendChild(lab);
+  $('amount').hidden=false;$('amount').type='number';$('amount').min='0';$('amount').max='17';$('amount').value='';
+  $('confirm').textContent='Lock module';$('confirm').hidden=false;
+  option('Cancel',()=>{mode='move';hidePanel();update();});
+  update();$('amount').focus();
+}
+function confirmLock(){
+  if(mode!=='lock')return;
+  const value=$('amount').value.trim();
+  const n=Number(value);
+  // Preserve the worksheet's numeric range check, but protect the browser input.
+  if(!value||!Number.isInteger(n)){say('Invalid module. Operation failed.');}
+  else if(n<0||n>17){say('Invalid module. Operation failed.');}
+  else if(n===g.queen){say('Operation failed. Unable to lock module.');}
+  else{
+    g.locked=n;
+    say('Aliens cannot get into module '+g.locked);
+    const used=25+5*randint(0,5);
+    g.power-=used;
+    if(g.power<=0)g.alive=false;
+  }
+  if(!g.alive){finish();return;}
+  mode='move';hidePanel();
+  say('What do you want to do next? (MOVE, SCANNER)');
+  update();
+}
+function workerEncounter(){
+  say('Startled, a young alien scuttles across the floor.');
+  say('It turns and leaps towards us.');
+  chooseWorkerAction();
+}
+function chooseWorkerAction(){
+  mode='workerAction';
+  say('You can:');
+  say('- Short blast your flamethrower to frighten it away.');
+  say('- Long blast your flamethrower to try to kill it.');
+  showPanel('Press the trigger (S, L):');
+  option('S: Short blast',()=>chooseWorkerFuel('S'));
+  option('L: Long blast',()=>chooseWorkerFuel('L'));
+  update();
+}
+function chooseWorkerFuel(action){
+  if(mode!=='workerAction')return;
+  workerAction=action;
+  mode='workerFuel';
+  showPanel('How much fuel will you use?');
+  $('amount-label').hidden=false;
+  $('amount').hidden=false;
+  $('amount').type='number';$('amount').min='1';$('amount').removeAttribute('max');$('amount').value='';
+  $('confirm').textContent='Use flamethrower';$('confirm').hidden=false;
+  update();$('amount').focus();
+}
+function confirmWorkerFuel(){
+  if(mode!=='workerFuel')return;
+  const value=$('amount').value.trim();
+  if(!/^\d+$/.test(value)||Number(value)===0||!Number.isSafeInteger(Number(value))){
+    say('Please enter a positive whole number.');
+    $('input-feedback').textContent='Please enter a positive whole number.';
+    return;
+  }
+  const used=Number(value);
+  g.fuel-=used;
+  if(g.fuel<=0){g.alive=false;finish();return;}
+  const needed=workerAction==='S'?30+10*randint(0,5):90+10*randint(0,5);
+  if(used<needed){
+    say("The alien squeals but is not dead. It's angry.");
+    chooseWorkerAction();return;
+  }
+  if(workerAction==='S')say('The alien scuttles away into the corner of the room.');
+  else{say('The alien has been destroyed.');g.workers=g.workers.filter(n=>n!==g.module);}
+  afterEncounter();
+}
+$('lock').addEventListener('click',beginLock);
+$('confirm').addEventListener('click',()=>{if(mode==='lock')confirmLock();else if(mode==='workerFuel')confirmWorkerFuel();});
+$('amount').addEventListener('keydown',e=>{if(e.key==='Enter')$('confirm').click();});
+$('restart').addEventListener('click',start);
+start();
+</script>
+</body>
+</html>
